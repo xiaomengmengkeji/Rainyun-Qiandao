@@ -37,7 +37,7 @@ jobs:
       - name: 安装Chrome和ChromeDriver
         run: |
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable curl unzip jq
+          sudo apt-get install -y google-chrome-stable curl unzip jq xvfb xauth
           
           CHROME_FULL_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
           CHROME_MILESTONE=$(echo "$CHROME_FULL_VERSION" | cut -d'.' -f1)
@@ -103,8 +103,11 @@ jobs:
       
       - name: 执行签到脚本
        # 开启debug查看完整过程
-        run: python rainyun.py
+        # 使用 Xvfb 提供虚拟显示，让 Chrome 以有头模式运行，降低人机验证拦截概率
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python rainyun.py
         env:
+          # 与真实用户时区一致，避免 Cap 指纹异常
+          TZ: Asia/Shanghai
           # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
           RAINYUN_PASS: ${{ secrets.RAINYUN_PASS }}

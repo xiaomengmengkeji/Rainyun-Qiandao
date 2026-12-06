@@ -253,6 +253,12 @@ def init_selenium(account_id: str, proxy: str = None):
         ops.add_argument("--headless")
         ops.add_argument("--disable-gpu")
         chromedriver_path = "/usr/bin/chromedriver"
+            ops.add_argument("--headless=new")
+        chromedriver_path = None
+        for path in ("/usr/local/bin/chromedriver", "/usr/bin/chromedriver"):
+            if os.path.exists(path):
+                chromedriver_path = path
+                break
         
         if os.path.exists(chromedriver_path):
             logger.info(f"使用 Docker 镜像的 ChromeDriver: {chromedriver_path}")
@@ -622,63 +628,305 @@ def get_task_button_text(driver, By):
             continue
     return ""
 
+        } catch (_) {}
+    };
+    document.addEventListener('solve', function(e){
+        try {
+            window.__capEvents.push({type: 'solve', ts: Date.now(), detail: JSON.parse(JSON.stringify(e.detail || {}))});
+        } catch (_) {
+            window.__capEvents.push({type: 'solve', ts: Date.now(), raw: String(e.detail)});
+        }
+    }, true);
+    document.addEventListener('error', function(e){
+        try {
+            const d = e.detail || {};
+            if (d && d.isCap) {
+                window.__capEvents.push({type: 'error', ts: Date.now(), code: d.code || '', message: d.message || '', raw: JSON.stringify(d)});
+            }
+        } catch (_) {}
+    }, true);
+    const interesting = function(u){
+        return /cap\\.rainyun\\.cn|reward|cap_token|tasks/i.test(String(u || ''));
+    };
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+        window.fetch = function(input, init){
+            const url = (typeof input === 'string') ? input : ((input && input.url) || '');
+            const p = origFetch.apply(this, arguments);
+            if (interesting(url)) {
+                p.then(function(r){
+                    r.clone().text().then(function(t){
+                        window.__netLogPush({kind: 'fetch', url: url, status: r.status, body: String(t).slice(0, 1500)});
+                    }, function(){});
+                }, function(err){
+                    window.__netLogPush({kind: 'fetch', url: url, error: String(err)});
+                });
+            }
+            return p;
+        };
+    }
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url){
+        this.__capUrl = url;
+        this.__capMethod = method;
+        return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function(body){
+        if (interesting(this.__capUrl)) {
+            const self = this;
+            this.addEventListener('loadend', function(){
+                window.__netLogPush({
+                    kind: 'xhr',
+                    method: self.__capMethod,
+                    url: self.__capUrl,
+                    status: self.status,
+                    body: String(self.responseText || '').slice(0, 1500)
+                });
+            });
+        }
+        return origSend.apply(this, arguments);
+    };
+})();
+"""
+
+def install_cap_diagnostics(driver):
+    try:
+        driver.execute_script(CAP_DIAG_SCRIPT)
+    except Exception:
+        pass
+
+def collect_cap_diagnostics(driver):
+    """收集 Cap 事件 / 关键网络响应 / toast 文案，用于定位验证失败原因"""
+    result = {"cap_events": [], "net": [], "toast": []}
+    try:
+        data = driver.execute_script(
+            "return {cap: window.__capEvents || [], net: window.__netLog || []};")
+        if isinstance(data, dict):
+            result["cap_events"] = data.get("cap") or []
+            result["net"] = data.get("net") or []
+    except Exception:
+        pass
+    try:
+        toast = driver.execute_script("""
+            const nodes = document.querySelectorAll('.toast-body, .b-toast, [role=alert], .toast');
+            return Array.from(nodes).map(n => (n.innerText || '').trim()).filter(t => t).slice(0, 6);
+        """)
+        if isinstance(toast, list):
+            result["toast"] = toast
+    except Exception:
+        pass
+    return result
+
+def _cap_attach_listeners(driver):
+    """直接在 cap-widget 元素上监听 solve/error（事件可能不冒泡到 document）"""
+    try:
+        driver.execute_script("""
+            const w = document.querySelector('cap-widget');
+            if (!w || w.__capHooked) return;
+            w.__capHooked = true;
+            window.__capEvents = window.__capEvents || [];
+            w.addEventListener('solve', e => {
+                try { window.__capEvents.push({type: 'solve', ts: Date.now(), detail: JSON.parse(JSON.stringify(e.detail || {}))}); }
+                catch (_) {}
+            });
+            w.addEventListener('error', e => {
+                try {
+                    const d = e.detail || {};
+                    window.__capEvents.push({type: 'error', ts: Date.now(), code: d.code || '', message: d.message || '', raw: JSON.stringify(d)});
+                } catch (_) {}
+            });
+        """)
+    except Exception:
+        pass
+
+def _cap_checkbox_point(driver):
+    """获取验证复选框在视口中的中心坐标"""
+    try:
+        return driver.execute_script("""
+            const w = document.querySelector('cap-widget');
+            if (!w || !w.shadowRoot) return null;
+            const b = w.shadowRoot.querySelector('.captcha-trigger')
+                   || w.shadowRoot.querySelector('.checkbox')
+                   || w.shadowRoot.querySelector('.captcha');
+            if (!b) return null;
+            const r = b.getBoundingClientRect();
+            if (!r || r.width <= 0 || r.height <= 0) return null;
+            return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+        """)
+    except Exception:
+        return None
+
+def _cap_human_click(driver):
+    """用 CDP 派发真实鼠标事件完成点击，产生 trusted 事件与行为轨迹"""
+    pt = _cap_checkbox_point(driver)
+    if not pt:
+        return False
+    x, y = pt["x"], pt["y"]
+    try:
+        start_x = max(1, x - random.randint(260, 420))
+        start_y = max(1, y - random.randint(140, 260))
+        steps = random.randint(5, 8)
+        for i in range(1, steps + 1):
+            t = i / steps
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mouseMoved",
+                "x": int(start_x + (x - start_x) * t + random.uniform(-3, 3)),
+                "y": int(start_y + (y - start_y) * t + random.uniform(-3, 3)),
+                "button": "none", "buttons": 0, "pointerType": "mouse",
+            })
+            time.sleep(random.uniform(0.05, 0.14))
+        time.sleep(random.uniform(0.12, 0.35))
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y,
+            "button": "none", "buttons": 0, "pointerType": "mouse",
+        })
+        time.sleep(random.uniform(0.08, 0.2))
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": "left",
+            "buttons": 1, "clickCount": 1, "pointerType": "mouse",
+        })
+        time.sleep(random.uniform(0.04, 0.09))
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": "left",
+            "buttons": 0, "clickCount": 1, "pointerType": "mouse",
+        })
+        return True
+    except Exception:
+        return False
+
+def _cap_human_jitter(driver):
+    """验证过程中产生轻微鼠标移动，模拟真人行为"""
+    try:
+        pt = _cap_checkbox_point(driver)
+        if not pt:
+            return
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved",
+            "x": max(1, pt["x"] + random.randint(-6, 6)),
+            "y": max(1, pt["y"] + random.randint(-6, 6)),
+            "button": "none", "buttons": 0, "pointerType": "mouse",
+        })
+    except Exception:
+        pass
+
 def solve_cap_captcha(driver, logger_adapter, timeout=45):
-    """自动完成 Cap.js 人机验证：点击开放 Shadow DOM 内的复选框"""
+    """自动完成 Cap.js 人机验证，返回 (是否成功, 说明)。
+
+    成功必须有明确凭证（solve 事件 token / widget token / data-state=done）；
+    组件消失不再视为成功。
+    """
     deadline = time.time() + timeout
+    first_click_at = time.time() + random.uniform(1.5, 3.0)
     last_click = 0.0
     clicks = 0
+    last_state = ""
+
+    # 点击前先产生一段自然的鼠标轨迹（Cap 会采集行为标记）
+    warm_end = time.time() + random.uniform(0.8, 1.6)
+    while time.time() < warm_end:
+        _cap_human_jitter(driver)
+        time.sleep(random.uniform(0.15, 0.35))
+
+    # 只关注本轮验证产生的事件，避免上一轮的 error 事件误判
+    try:
+        driver.execute_script("window.__capSince = Date.now();")
+    except Exception:
+        pass
 
     while time.time() < deadline:
+        _cap_attach_listeners(driver)
         try:
             info = driver.execute_script("""
                 const w = document.querySelector('cap-widget');
-                if (!w) return {present: false};
+                const since = window.__capSince || 0;
+                const events = (window.__capEvents || []).filter(e => (e.ts || 0) >= since);
+                const solveEvent = events.filter(e => e.type === 'solve').pop();
+                const errorEvent = events.filter(e => e.type === 'error').pop();
+                if (!w) {
+                    return {present: false, solve: solveEvent || null, error: errorEvent || null};
+                }
                 const sr = w.shadowRoot;
                 const captcha = sr ? sr.querySelector('.captcha') : null;
+                let label = '';
+                try {
+                    const el = sr ? sr.querySelector('.label.active, .label') : null;
+                    label = el ? (el.innerText || '').trim() : '';
+                } catch (_) {}
                 return {
                     present: true,
                     state: captcha ? (captcha.getAttribute('data-state') || '') : '',
-                    checkbox: !!(sr && sr.querySelector('.checkbox'))
+                    label: label,
+                    token: w.token || w.tokenValue || '',
+                    solve: solveEvent || null,
+                    error: errorEvent || null
                 };
             """)
         except Exception:
             info = None
 
-        if not info or not info.get("present"):
-            # 验证组件消失，说明流程已结束
-            return True
+        if not info:
+            time.sleep(1)
+            continue
 
+        solve_event = info.get("solve") or None
+        error_event = info.get("error") or None
         state = (info.get("state") or "").lower()
+
+        if solve_event:
+            detail_obj = solve_event.get("detail")
+            if isinstance(detail_obj, dict) and detail_obj.get("token"):
+                logger_adapter.info("人机验证已通过，获得验证凭证")
+                return True, "solve"
+        if error_event:
+            code = error_event.get("code") or "unknown"
+            message = error_event.get("message") or ""
+            return False, f"cap_error: {code} {message}".strip()
+        if info.get("token"):
+            return True, "token"
         if state in ("done", "solved", "success", "verified"):
-            return True
+            return True, f"state={state}"
+
+        if state != last_state and state:
+            last_state = state
+            logger_adapter.info(f"人机验证组件状态: {state}")
+
+        if not info.get("present"):
+            return False, "cap_widget_disappeared_without_token"
 
         now = time.time()
-        if clicks < 4 and now - last_click >= 6:
-            try:
-                clicked = driver.execute_script("""
-                    const w = document.querySelector('cap-widget');
-                    if (!w || !w.shadowRoot) return false;
-                    const box = w.shadowRoot.querySelector('.captcha-trigger')
-                             || w.shadowRoot.querySelector('.checkbox')
-                             || w.shadowRoot.querySelector('.captcha');
-                    if (!box) return false;
-                    box.click();
-                    return true;
-                """)
-                if clicked:
-                    clicks += 1
-                    last_click = now
-                    logger_adapter.info(f"已点击人机验证（第 {clicks} 次）")
-            except Exception:
-                pass
+        # 仅在空闲态点击；验证进行中重复点击会中断当前挑战
+        idle = state in ("", "idle")
+        if idle and clicks < 2 and now >= first_click_at and now - last_click >= 25:
+            clicked = _cap_human_click(driver)
+            if not clicked:
+                try:
+                    clicked = driver.execute_script("""
+                        const w = document.querySelector('cap-widget');
+                        if (!w || !w.shadowRoot) return false;
+                        const box = w.shadowRoot.querySelector('.captcha-trigger')
+                                 || w.shadowRoot.querySelector('.checkbox')
+                                 || w.shadowRoot.querySelector('.captcha');
+                        if (!box) return false;
+                        box.click();
+                        return true;
+                    """)
+                except Exception:
+                    clicked = False
+            if clicked:
+                clicks += 1
+                last_click = now
+                logger_adapter.info(f"已点击人机验证（第 {clicks} 次）")
 
+        _cap_human_jitter(driver)
         time.sleep(1)
 
-    logger_adapter.warning("人机验证未完成")
-    return False
+    return False, "cap_timeout"
 
 def claim_daily_reward(driver, By, logger_adapter, timeout=90):
     """在“每日签到”弹窗内选择 500 积分并完成人机验证，返回 (是否成功, 说明)"""
+    install_cap_diagnostics(driver)
+
     deadline = time.time() + 15
     title, status = "", ""
     while time.time() < deadline:
@@ -697,6 +945,8 @@ def claim_daily_reward(driver, By, logger_adapter, timeout=90):
     deadline = time.time() + max(timeout, 30)
     reward_clicks = 0
     cap_rounds = 0
+    last_open = 0.0
+    last_problem = ""
 
     while time.time() < deadline:
         title, status = get_checkin_state(driver, By)
@@ -708,6 +958,18 @@ def claim_daily_reward(driver, By, logger_adapter, timeout=90):
             btn_text = get_task_button_text(driver, By)
             if "已完成" in btn_text:
                 return True, btn_text
+            # 验证失败后弹窗可能被关闭，重新打开继续尝试
+            if time.time() - last_open >= 5:
+                try:
+                    entry = driver.find_element(
+                        By.CSS_SELECTOR, "button.daily-check-in-task")
+                    driver.execute_script("arguments[0].click();", entry)
+                    last_open = time.time()
+                    logger_adapter.info("签到弹窗已关闭，重新打开")
+                    time.sleep(1.5)
+                    continue
+                except Exception:
+                    pass
 
         # 1. 人机验证优先
         try:
@@ -717,9 +979,31 @@ def claim_daily_reward(driver, By, logger_adapter, timeout=90):
         if has_cap:
             cap_rounds += 1
             logger_adapter.info(f"检测到人机验证（第 {cap_rounds} 轮），尝试自动完成")
-            solved = solve_cap_captcha(driver, logger_adapter, timeout=45)
-            logger_adapter.info(f"人机验证结果: {solved}")
-            time.sleep(2)
+            solved, detail = solve_cap_captcha(driver, logger_adapter, timeout=60)
+            logger_adapter.info(f"人机验证结果: {solved} ({detail})")
+            if not solved:
+                diag = collect_cap_diagnostics(driver)
+                logger_adapter.warning(f"人机验证诊断: {json.dumps(diag, ensure_ascii=False)[:2000]}")
+                last_problem = detail
+                if any(k in detail for k in ("instr", "csp", "automated", "blocked")):
+                    return False, f"人机验证被拦截: {detail}"
+            else:
+                # 验证已通过，等待应用提交签到结果（标题/状态变化或弹窗关闭）
+                wait_end = time.time() + 10
+                while time.time() < wait_end:
+                    t2, s2 = get_checkin_state(driver, By)
+                    if "今日已签到" in t2 or "已领取" in s2:
+                        return True, s2 or t2
+                    if not t2:
+                        btn_text = get_task_button_text(driver, By)
+                        if "已完成" in btn_text:
+                            return True, btn_text
+                    time.sleep(0.5)
+                diag = collect_cap_diagnostics(driver)
+                logger_adapter.warning(
+                    f"验证通过但签到未生效，诊断: {json.dumps(diag, ensure_ascii=False)[:2000]}")
+                last_problem = "验证通过但签到未生效"
+            time.sleep(1)
             continue
 
         # 2. 选择“500 积分”奖励
@@ -745,7 +1029,7 @@ def claim_daily_reward(driver, By, logger_adapter, timeout=90):
                     target = btn
                     break
 
-            if target is not None and reward_clicks < 5:
+            if target is not None and reward_clicks < 6:
                 try:
                     driver.execute_script(
                         "arguments[0].scrollIntoView({block: 'center'});", target)
@@ -761,7 +1045,12 @@ def claim_daily_reward(driver, By, logger_adapter, timeout=90):
         time.sleep(1)
 
     title, status = get_checkin_state(driver, By)
-    return False, f"签到未生效: 标题=[{title}] 状态=[{status}]"
+    diag = collect_cap_diagnostics(driver)
+    logger_adapter.warning(f"签到失败诊断: {json.dumps(diag, ensure_ascii=False)[:2000]}")
+    detail = f"标题=[{title}] 状态=[{status}]"
+    if last_problem:
+        detail = f"{detail} 原因=[{last_problem}]"
+    return False, f"签到未生效: {detail}"
 
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
@@ -794,10 +1083,23 @@ def run_checkin(account_user=None, account_pwd=None):
         with open("stealth.min.js", mode="r") as f:
             js = f.read()
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        # 清理 ChromeDriver 注入的 cdc_ 变量，减少自动化特征
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            (function () {
+                try {
+                    for (const k of Object.getOwnPropertyNames(window)) {
+                        if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                            try { delete window[k]; } catch (e) {}
+                        }
+                    }
+                } catch (e) {}
+            })();
+        """})
+        try:
+            real_ua = driver.execute_script("return navigator.userAgent;")
+            logger_adapter.info(f"浏览器 User-Agent: {real_ua}")
+        except Exception:
+            pass
         
         wait = WebDriverWait(driver, timeout)
         
