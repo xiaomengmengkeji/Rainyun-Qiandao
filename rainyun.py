@@ -978,9 +978,9 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user)
         
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+        # 不要注入 stealth.min.js：它会代理 iframe.contentWindow，
+        # 而 Cap 组件用 e.source !== iframe.contentWindow 校验消息来源，
+        # 代理后两者永不相等，导致 instr_timeout（Instrumentation timed out）。
         # 清理 ChromeDriver 注入的 cdc_ 变量，减少自动化特征
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
             (function () {
@@ -996,6 +996,13 @@ def run_checkin(account_user=None, account_pwd=None):
         try:
             real_ua = driver.execute_script("return navigator.userAgent;")
             logger_adapter.info(f"浏览器 User-Agent: {real_ua}")
+        except Exception:
+            pass
+        try:
+            env = driver.execute_script(
+                "return {webdriver: navigator.webdriver, plugins: navigator.plugins.length,"
+                " chrome: !!window.chrome, outer: [outerWidth, outerHeight]};")
+            logger_adapter.info(f"浏览器环境: {env}")
         except Exception:
             pass
         
