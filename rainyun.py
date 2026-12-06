@@ -492,6 +492,109 @@ def get_url_from_style(style):
     import re
     return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
 
+def capture_page_message(driver):
+    """提取页面上的错误提示，便于定位登录失败原因"""
+    selectors = [
+        ".el-message__content",
+        ".el-notification__content",
+        ".ant-message-notice-content",
+        "[class*='toast']",
+        "[class*='Toast']",
+        "[class*='message']",
+    ]
+    By = import_selenium_modules()['By']
+    for selector in selectors:
+        try:
+            elements = driver.find_elements(By.CSS_SELECTOR, selector)
+        except Exception:
+            continue
+        for el in elements:
+            try:
+                if el.is_displayed():
+                    text = el.text.strip()
+                    if text:
+                        return text
+            except Exception:
+                continue
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+    except Exception:
+        return ""
+
+    keywords = ("错误", "失败", "频繁", "锁定", "不正确", "无效", "过期")
+    for line in body_text.splitlines():
+        line = line.strip()
+        if line and len(line) <= 60 and any(k in line for k in keywords):
+            return line
+    return ""
+
+def find_reward_button(driver, By, timeout):
+    """按文字查找签到按钮，避免固定 XPath 随页面改版失效"""
+    xpaths = [
+        "//a[normalize-space(.)='领取奖励']",
+        "//button[normalize-space(.)='领取奖励']",
+        "//a[contains(normalize-space(.),'领取奖励')]",
+        "//button[contains(normalize-space(.),'领取奖励')]",
+        "//a[contains(normalize-space(.),'立即领取')]",
+        "//button[contains(normalize-space(.),'立即领取')]",
+        "//a[contains(normalize-space(.),'已领取')]",
+        "//button[contains(normalize-space(.),'已领取')]",
+        "//a[contains(normalize-space(.),'已签到')]",
+    ]
+    legacy_xpath = ('//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]'
+                    '/div/div[1]/div/div[1]/div/span[2]/a')
+
+    end_time = time.time() + min(max(timeout, 5), 10)
+    legacy = None
+    while time.time() < end_time:
+        for xpath in xpaths:
+            try:
+                elements = driver.find_elements(By.XPATH, xpath)
+            except Exception:
+                continue
+            for el in elements:
+                try:
+                    if el.is_displayed():
+                        return el
+                except Exception:
+                    continue
+        if legacy is None:
+            try:
+                legacy = driver.find_element(By.XPATH, legacy_xpath)
+            except Exception:
+                legacy = None
+        time.sleep(0.5)
+    return legacy
+
+def read_points(driver, By):
+    """读取当前积分，兼容页面结构变化"""
+    xpaths = [
+        '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3',
+        "//h3[contains(@class,'point')]",
+        "//*[contains(@class,'point')]//h3",
+    ]
+    for xpath in xpaths:
+        try:
+            raw = driver.find_element(By.XPATH, xpath).get_attribute("textContent") or ""
+        except Exception:
+            continue
+        digits = re.findall(r'\d+', raw)
+        if digits:
+            return int(''.join(digits))
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+    except Exception:
+        return None
+    for pattern in (r'积分[^\d]{0,12}([\d,]+)', r'([\d,]+)\s*积分'):
+        match = re.search(pattern, body_text)
+        if match:
+            digits = re.findall(r'\d+', match.group(1))
+            if digits:
+                return int(''.join(digits))
+    return None
+
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -537,15 +640,58 @@ def run_checkin(account_user=None, account_pwd=None):
         
         if "/auth/login" in driver.current_url:
             logger_adapter.info("Cookie 已失效，使用账号密码登录")
-            
-            try:
-                username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
-                password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-                login_button = wait.until(EC.visibility_of_element_located((By.XPATH,
+
+            def fill_credentials():
+                username_input = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
+                password_input = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
+                username_input.clear()
+                username_input.send_keys(current_user)
+                password_input.clear()
+                password_input.send_keys(current_pwd)
+                # 确保 Vue 的双向绑定收到输入事件
+                driver.execute_script(
+                    "for (const el of arguments) {"
+                    "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+                    "  el.dispatchEvent(new Event('change', {bubbles: true}));"
+                    "}", username_input, password_input)
+                time.sleep(0.3)
+                return password_input
+
+            def click_login():
+                login_button = wait.until(EC.element_to_be_clickable((By.XPATH,
                     '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
-                username.send_keys(current_user)
-                password.send_keys(current_pwd)
-                login_button.click()
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", login_button)
+                time.sleep(0.2)
+                try:
+                    login_button.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", login_button)
+
+            def handle_captcha_if_any():
+                try:
+                    captcha_iframe = wait.until(
+                        EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
+                except TimeoutException:
+                    logger_adapter.info("未触发验证码")
+                    return
+                logger_adapter.warning("触发验证码！")
+                driver.switch_to.frame(captcha_iframe)
+                try:
+                    process_captcha(driver, wait)
+                finally:
+                    driver.switch_to.default_content()
+
+            def wait_login_done(seconds):
+                deadline = time.time() + seconds
+                while time.time() < deadline:
+                    if "/auth/login" not in driver.current_url:
+                        return True
+                    time.sleep(0.5)
+                return "/auth/login" not in driver.current_url
+
+            try:
+                fill_credentials()
+                click_login()
             except TimeoutException:
                 logger_adapter.error("页面加载超时")
                 return {
@@ -553,28 +699,48 @@ def run_checkin(account_user=None, account_pwd=None):
                     'username': masked_user,
                     'retries': retry_stats['count']
                 }
-            
-            try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                process_captcha(driver, wait)
-            except TimeoutException:
-                logger_adapter.info("未触发验证码")
-            
-            time.sleep(5)
+            except Exception as e:
+                logger_adapter.error(f"登录表单操作失败: {e}")
+                return {
+                    'status': False, 'msg': f'登录表单操作失败: {str(e)[:30]}', 'points': 0,
+                    'username': masked_user,
+                    'retries': retry_stats['count']
+                }
+
+            handle_captcha_if_any()
+            logged_in = wait_login_done(15)
+
+            if not logged_in:
+                page_message = capture_page_message(driver)
+                logger_adapter.warning(f"登录未跳转，页面提示: {page_message or '无'}")
+
+                # 重试一次：重新填写并回车提交
+                try:
+                    password_input = fill_credentials()
+                    from selenium.webdriver.common.keys import Keys
+                    password_input.send_keys(Keys.ENTER)
+                except Exception as e:
+                    logger_adapter.warning(f"重试登录提交失败: {e}")
+                handle_captcha_if_any()
+                logged_in = wait_login_done(15)
+
             driver.switch_to.default_content()
             dismiss_modal_confirm(driver, timeout)
-            
-            if "/dashboard" in driver.current_url or "/account" in driver.current_url:
+
+            if logged_in:
                 logger_adapter.info("登录成功！")
                 save_cookies(driver, current_user)
                 driver.get("https://app.rainyun.com/account/reward/earn")
                 time.sleep(2)
             else:
-                logger_adapter.error(f"登录失败，当前页面: {driver.current_url}")
+                page_message = capture_page_message(driver)
+                logger_adapter.error(
+                    f"登录失败，当前页面: {driver.current_url}"
+                    + (f"，页面提示: {page_message}" if page_message else ""))
                 return {
-                    'status': False, 'msg': '登录失败', 'points': 0,
+                    'status': False,
+                    'msg': f'登录失败{(": " + page_message) if page_message else ""}',
+                    'points': 0,
                     'username': masked_user,
                     'retries': retry_stats['count']
                 }
@@ -589,14 +755,18 @@ def run_checkin(account_user=None, account_pwd=None):
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
         
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
+        earn = find_reward_button(driver, By, timeout)
+        btn_text = earn.text.strip() if earn is not None else ""
         logger_adapter.info(f"签到按钮文字: [{btn_text}]")
         
-        if btn_text == "领取奖励":
+        if earn is not None and "领取" in btn_text and "已" not in btn_text:
             logger_adapter.info("点击领取奖励")
-            earn.click()
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", earn)
+                time.sleep(0.3)
+                earn.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", earn)
             state = wait_captcha_or_modal(driver, timeout)
             if state == "captcha":
                 logger_adapter.info("处理验证码")
@@ -607,20 +777,34 @@ def run_checkin(account_user=None, account_pwd=None):
                 finally:
                     driver.switch_to.default_content()
                 driver.implicitly_wait(5)
+            elif state == "modal":
+                logger_adapter.info("已关闭提示弹窗")
             else:
                 logger_adapter.info("未触发验证码")
-        else:
+        elif earn is not None:
             logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+        else:
+            logger_adapter.warning("未找到签到按钮，尝试确认页面状态")
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
-        logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
+        current_points = read_points(driver, By)
+        if current_points is not None:
+            logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
+        else:
+            logger_adapter.warning("未能读取页面积分")
+
+        if earn is None and current_points is None:
+            logger_adapter.error("签到页面未正常加载（无签到按钮且无积分）")
+            return {
+                'status': False, 'msg': '签到页面未正常加载', 'points': 0,
+                'username': masked_user,
+                'retries': retry_stats['count']
+            }
+
         logger_adapter.info("签到任务执行成功！")
         return {
             'status': True,
             'msg': '签到成功',
-            'points': current_points,
+            'points': current_points if current_points is not None else 0,
             'username': masked_user,
             'retries': retry_stats['count']
         }
