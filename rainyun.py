@@ -11,6 +11,8 @@ import subprocess
 from datetime import datetime, timedelta
 
 selenium_modules = None
+# 模块级 logger：被 save_cookies 等函数引用，提前定义避免导入场景下 NameError
+logger = logging.getLogger(__name__)
 
 def import_selenium_modules():
     global selenium_modules
@@ -237,11 +239,23 @@ def save_cookies(driver, account_id):
     
     try:
         cookies = driver.get_cookies()
-        with open(cookie_path, 'w', encoding='utf-8') as f:
-            json.dump(cookies, f, ensure_ascii=False)
+        # 先写临时文件再原子替换：多账号并发或用户名重复时会写同一路径，
+        # 直接用 'w' 打开会互相截断 JSON，导致下次无法加载 Cookie
+        tmp_path = f"{cookie_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(cookies, f, ensure_ascii=False)
+            os.replace(tmp_path, cookie_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            raise
         logger.info("Cookie 已保存到本地")
     except Exception as e:
-        logger.warning(f"保存 Cookie 失败: {e}")
+        logger.warning(f"保存 Cookie 失败: {type(e).__name__}")
 
 def load_cookies(driver, account_id):
     if not account_id:
@@ -274,7 +288,7 @@ def load_cookies(driver, account_id):
         logger.warning(f"加载 Cookie 失败: {e}")
         return False
 
-def process_captcha(driver, wait):
+def process_captcha(driver, wait, attempt=1, max_attempts=5):
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.wait import WebDriverWait
@@ -287,9 +301,17 @@ def process_captcha(driver, wait):
         logger.info("未检测到可处理验证码内容，跳过验证码处理")
         return
 
-    download_captcha_img(driver, wait)
+    bg_bytes, sprite_bytes = download_captcha_img(driver, wait)
     
-    positions = ICR.find_part_positions("temp/captcha.jpg", "temp/sprite.jpg", 'template')
+    positions = []
+    if bg_bytes and sprite_bytes:
+        try:
+            # 直接用内存字节识别，避免并发账号共享文件被覆盖/删除
+            positions = ICR.find_part_positions(bg_bytes, sprite_bytes, 'template')
+        except Exception as ocr_error:
+            logger.error(f"验证码识别异常: {ocr_error}")
+    else:
+        logger.error("验证码图片下载失败")
     
     if positions:
         logger.info(f"识别到 {len(positions)} 个图案位置")
@@ -299,12 +321,15 @@ def process_captcha(driver, wait):
             slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
             style = slideBg.get_attribute("style")
             
-            import re
-            bg_width = float(re.search(r'width:\s*([\d.]+)px', style).group(1))
-            bg_height = float(re.search(r'height:\s*([\d.]+)px', style).group(1))
+            import re as _re
+            m_width = _re.search(r'width:\s*([\d.]+)px', style)
+            m_height = _re.search(r'height:\s*([\d.]+)px', style)
+            if not m_width or not m_height:
+                raise RuntimeError(f"无法从验证码元素样式解析尺寸: {style!r}")
+            bg_width = float(m_width.group(1))
+            bg_height = float(m_height.group(1))
             
-            import cv2
-            captcha = cv2.imread("temp/captcha.jpg")
+            captcha = ICR.load_image(bg_bytes)
             raw_w, raw_h = captcha.shape[1], captcha.shape[0]
             
             final_x = int(x / raw_w * bg_width - bg_width / 2)
@@ -318,7 +343,7 @@ def process_captcha(driver, wait):
         confirm.click()
         time.sleep(5)
         result = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
-        if result.get_attribute("class") == 'tc-opera pointer show-success':
+        if 'show-success' in (result.get_attribute("class") or ""):
             logger.info("验证码通过")
             return
         else:
@@ -326,22 +351,20 @@ def process_captcha(driver, wait):
     else:
         logger.error("验证码识别失败，正在重试")
     
+    if attempt >= max_attempts:
+        # 原实现无条件递归：持续失败会撞 RecursionError，改为有限次数后交给账号级重试
+        raise RuntimeError(f"验证码连续 {attempt} 次尝试未通过，放弃本次处理")
+    
     reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
     time.sleep(5)
     reload.click()
     time.sleep(5)
-    process_captcha(driver, wait)
+    process_captcha(driver, wait, attempt + 1, max_attempts)
 
 def download_captcha_img(driver, wait):
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.wait import WebDriverWait
-    
-    if os.path.exists("temp"):
-        for filename in os.listdir("temp"):
-            file_path = os.path.join("temp", filename)
-            if os.path.isfile(file_path) or os.path.islink(file_path):
-                os.remove(file_path)
     
     try:
         current_ua = driver.execute_script("return navigator.userAgent;")
@@ -352,17 +375,18 @@ def download_captcha_img(driver, wait):
     img1_style = slideBg.get_attribute("style")
     img1_url = get_url_from_style(img1_style)
     logger.info("开始下载验证码图片(1): " + img1_url)
-    download_image(img1_url, "captcha.jpg", user_agent=current_ua)
+    bg_bytes = download_image_bytes(img1_url, user_agent=current_ua)
     
     sprite = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="instruction"]/div/img')))
     img2_url = sprite.get_attribute("src")
     logger.info("开始下载验证码图片(2): " + img2_url)
-    download_image(img2_url, "sprite.jpg", user_agent=current_ua)
-
-def download_image(url, filename, user_agent=None):
-    import requests
+    sprite_bytes = download_image_bytes(img2_url, user_agent=current_ua)
     
-    os.makedirs("temp", exist_ok=True)
+    return bg_bytes, sprite_bytes
+
+def download_image_bytes(url, user_agent=None):
+    """下载图片并返回 bytes；不落地文件，避免并发账号共用文件名竞争。"""
+    import requests
     
     headers = {}
     if user_agent:
@@ -371,16 +395,11 @@ def download_image(url, filename, user_agent=None):
     try:
         response = requests.get(url, headers=headers, timeout=10)
         if response.status_code == 200:
-            path = os.path.join("temp", filename)
-            with open(path, "wb") as f:
-                f.write(response.content)
-            return True
-        else:
-            logger.error(f"下载图片失败！状态码: {response.status_code}")
-            return False
+            return response.content
+        logger.error(f"图片下载失败，状态码: {response.status_code} - {url}")
     except Exception as e:
-        logger.error(f"下载图片异常: {e}")
-        return False
+        logger.error(f"图片下载异常: {type(e).__name__} - {url}")
+    return None
 
 def get_url_from_style(style):
     import re
@@ -1274,7 +1293,10 @@ def parse_accounts():
     passwords = [p for p in passwords_raw.split("\n") if p.strip()]
     
     if len(usernames) != len(passwords):
-        logger.warning("用户名和密码数量不匹配，只使用匹配的部分")
+        logger.warning(
+            f"用户名({len(usernames)})与密码({len(passwords)})数量不匹配，仅使用前 "
+            f"{min(len(usernames), len(passwords))} 组，请检查配置避免账号漏签"
+        )
         min_len = min(len(usernames), len(passwords))
         usernames = usernames[:min_len]
         passwords = passwords[:min_len]
@@ -1282,9 +1304,11 @@ def parse_accounts():
     accounts = [(u.strip(), p.strip()) for u, p in zip(usernames, passwords) if u.strip() and p.strip()]
     
     if not accounts:
-        single_user = os.getenv("RAINYUN_USER", "username")
-        single_pwd = os.getenv("RAINYUN_PASS", "password")
-        accounts = [(single_user, single_pwd)]
+        # 原实现会退回假凭据 username/password 去登录，掩盖“未配置账号”的真实原因
+        raise ValueError(
+            "未检测到有效账号：请检查 RAINYUN_USER / RAINYUN_PASS 配置"
+            "（不能为空，且用户名与密码需一一对应）"
+        )
     
     logger.info(f"检测到 {len(accounts)} 个账号")
     for i, (username, _) in enumerate(accounts, 1):
@@ -1293,12 +1317,28 @@ def parse_accounts():
     
     return accounts
 
+def _safe_int_value(value, default, name="", min_value=None):
+    """整数解析失败或低于下界时回退默认值，避免误配置导致整轮签到崩溃。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        if value not in (None, ""):
+            logger.warning(f"配置 {name}={value!r} 无效，使用默认值 {default}")
+        return default
+    if min_value is not None and parsed < min_value:
+        logger.warning(f"配置 {name}={parsed} 低于下界 {min_value}，使用默认值 {default}")
+        return default
+    return parsed
+
 def run_all_accounts():
     import concurrent.futures
 
-    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES", "2"))
-    max_workers = int(os.getenv("MAX_WORKERS", "3"))
-    stagger_delay = int(os.getenv("MAX_DELAY", "15"))
+    # 兼容读取：优先工作流配置的 MAX_RETRIES，其次旧名 CHECKIN_MAX_RETRIES，默认 2
+    max_retries = _safe_int_value(
+        os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 2, "MAX_RETRIES", min_value=0)
+    # min_value=1：0 会让 ThreadPoolExecutor 直接抛错
+    max_workers = _safe_int_value(os.getenv("MAX_WORKERS"), 3, "MAX_WORKERS", min_value=1)
+    stagger_delay = _safe_int_value(os.getenv("MAX_DELAY"), 15, "MAX_DELAY", min_value=0)
     
     accounts = parse_accounts()
     results = {}
@@ -1381,6 +1421,7 @@ def run_all_accounts():
     
     failed_count = len(accounts) - success_count
     notify_only_failure = os.getenv("NOTIFY_ONLY_FAILURE", "false").lower() == "true"
+    notify_failed = False
     
     if accounts:
         if notify_only_failure and failed_count == 0:
@@ -1400,13 +1441,22 @@ def run_all_accounts():
                         else:
                             notification_content += f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
                 
-                notify.send(notification_title, notification_content)
+                # 三态结果：ok 已投递 / skipped 运维主动跳过 / failed 全部渠道失败
+                notify_result = notify.send(notification_title, notification_content)
+                logger.info(f"通知结果: {notify_result}")
+                if notify_result == "failed":
+                    notify_failed = True
+                    logger.error("所有通知渠道均未成功，将由工作流兜底通知补发")
             except Exception as e:
-                logger.warning(f"发送通知失败: {e}")
+                notify_failed = True
+                logger.warning(f"发送通知失败: {type(e).__name__}")
     
     logger.info("任务完成，执行最终清理...")
     cleanup_zombie_processes()
     
+    # 签到成功但通知失败也以非零退出，交给工作流兜底
+    if notify_failed:
+        return False
     return success_count > 0
 
 
@@ -1430,4 +1480,14 @@ if __name__ == "__main__":
     setup_sigchld_handler()
     cleanup_zombie_processes()
     
-    run_all_accounts()
+    try:
+        all_succeeded = run_all_accounts()
+    except Exception as run_error:
+        # 配置缺失等启动期错误：以非零退出，由工作流兜底通知告知用户
+        logger.error(f"签到任务执行失败: {run_error}")
+        sys.exit(1)
+    
+    # 全部账号失败时以非零退出，使工作流标记失败，避免长期无人察觉
+    if not all_succeeded:
+        logger.error("所有账号签到均失败，以失败状态退出")
+        sys.exit(1)

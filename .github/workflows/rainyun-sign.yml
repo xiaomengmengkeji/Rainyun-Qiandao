@@ -3,11 +3,25 @@ name: Rainyun 自动签到
 on:
   schedule:
     - cron: '0 2 * * *'  # UTC+8 12点执行
-  workflow_dispatch:  # 允许手动触发
+  
+  # 手动触发：可选择是否推送通知（默认关闭，避免与每日通知重复）
+  workflow_dispatch:
+    inputs:
+      notify:
+        description: '是否推送通知'
+        type: boolean
+        default: false
+
+# 同一时间只允许一个签到运行：避免两次运行并发时互相覆盖/清理对方的 Cookie 缓存
+concurrency:
+  group: rainyun-signin
+  cancel-in-progress: false
 
 jobs:
   sign-in:
     runs-on: ubuntu-24.04  # 固定24.04：Ubuntu 26.04 runner 无 Python 3.9 构建
+    # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
+    timeout-minutes: 30
     permissions:
       actions: write  # 允许删除缓存
     steps:
